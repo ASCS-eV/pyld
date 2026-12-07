@@ -20,7 +20,6 @@ import copy
 import json
 import math
 import re
-import sys
 import uuid
 import warnings
 from collections.abc import Callable
@@ -3445,18 +3444,18 @@ class JsonLdProcessor:
                     ctx = import_ctx
                     ctx['_uuid'] = str(uuid.uuid1())
 
-                    # cache processed result (only Python >= 3.6)
-                    # Note: this could potenially conflict if the import
-                    # were used in the same active context as a referenced
-                    # context and an import. In this case, we
-                    # could override the cached result, but seems unlikely.
-                    if sys.version_info[0] > 3 or sys.version_info[1] >= 6:
-                        resolved_import.set_processed(active_ctx, freeze(ctx))
+                    # Referencing and importing the same context from one active
+                    # context can overwrite the cached result.
+                    resolved_import.set_processed(active_ctx, freeze(ctx))
 
                 defined['@import'] = True
 
             # handle @base
-            if '@base' in ctx:
+            if '@base' in ctx and resolved_context.remote:
+                # @base is ignored in a remote context (Context Processing,
+                # step 5.7), but it is a keyword, not a term
+                defined['@base'] = True
+            elif '@base' in ctx:
                 base = ctx['@base']
                 if base is None:
                     base = None
@@ -3631,11 +3630,8 @@ class JsonLdProcessor:
             # cache and process scoped contexts against the complete context.
             rval['_uuid'] = str(uuid.uuid1())
 
-            # cache processed result (only Python >= 3.6)
-            # and give the context a unique identifier
             rval = freeze(rval)
-            if sys.version_info[0] > 3 or sys.version_info[1] >= 6:
-                resolved_context.set_processed(active_ctx, rval)
+            resolved_context.set_processed(active_ctx, rval)
 
         return rval
 
@@ -5398,14 +5394,13 @@ class JsonLdProcessor:
             ):
                 continue
 
-            # a CURIE is usable if:
+            # a CURIE is usable if the term is a prefix and:
             # 1. it has no mapping, OR
             # 2. value is None, which means we're not compacting an @value, AND
             #  the mapping matches the IRI
             curie = term + ':' + iri[len(definition['@id']) :]
-            is_usable_curie = (
-                active_ctx['mappings'][term]['_prefix']
-                and curie not in active_ctx['mappings']
+            is_usable_curie = active_ctx['mappings'][term]['_prefix'] and (
+                curie not in active_ctx['mappings']
                 or (
                     value is None
                     and active_ctx['mappings'].get(curie, {}).get('@id') == iri
@@ -5682,10 +5677,6 @@ class JsonLdProcessor:
                     code='invalid term definition',
                 )
 
-        # always compute whether term has a colon as an optimization for _compact_iri
-        colon = term.find(':')
-        mapping['_term_has_colon'] = colon > 0
-
         if '@reverse' in value:
             if '@id' in value:
                 raise JsonLdError(
@@ -5783,14 +5774,12 @@ class JsonLdProcessor:
 
                 # if term has the form of an IRI it must map the same
                 if re.match(r'.*((:[^:])|/)', term):
-                    updated_defined = defined.copy()
-                    updated_defined.update({term: True})
                     term_iri = self._expand_iri(
                         active_ctx,
                         term,
                         vocab=True,
                         local_ctx=local_ctx,
-                        defined=updated_defined,
+                        defined=defined | {term: True},
                     )
                     if term_iri != id_:
                         raise JsonLdError(
@@ -5802,9 +5791,12 @@ class JsonLdProcessor:
                         )
 
                 mapping['@id'] = id_
+                # only a simple term without ':' or '/' may be a prefix
+                # (Create Term Definition, step 14.2.5)
                 mapping['_prefix'] = (
                     _simple_term
-                    and not mapping['_term_has_colon']
+                    and ':' not in term
+                    and '/' not in term
                     and (
                         id_.startswith('_:')
                         or bool(re.match(r'.*[:/\?#\[\]@]$', id_))
@@ -5812,7 +5804,8 @@ class JsonLdProcessor:
                 )
         if '@id' not in mapping:
             # see if the term has a prefix
-            if mapping['_term_has_colon']:
+            colon = term.find(':')
+            if colon > 0:
                 prefix = term[0:colon]
                 if prefix in local_ctx:
                     # define parent prefix
@@ -6672,7 +6665,7 @@ try:
 except ImportError:
     try:
         _default_document_loader = aiohttp_document_loader()
-    except (ImportError, SyntaxError):
+    except ImportError:
         _default_document_loader = dummy_document_loader()
 
 
